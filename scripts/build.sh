@@ -57,9 +57,10 @@ fi
 echo "SCHEME_USED=$SCHEME" >> "$GITHUB_ENV"
 echo "Scheme: $SCHEME"
 
-run_build() {   # $1 = configuration
+run_build() {   # $1 = configuration, rest = extra build settings
   set -o pipefail
-  xcodebuild build "${ARGS[@]}" -scheme "$SCHEME" -configuration "$1" \
+  local cfg="$1"; shift
+  xcodebuild build "${ARGS[@]}" -scheme "$SCHEME" -configuration "$cfg" "$@" \
     -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$DD" \
     -skipPackagePluginValidation -skipMacroValidation \
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" EXPANDED_CODE_SIGN_IDENTITY="" \
@@ -72,6 +73,10 @@ CONFIG=Release
 run_build Release; RC=$?
 if [ $RC -ne 0 ] && ! grep -q "BUILD FAILED" "$LOG" && grep -q "configuration.*Release.*not" "$LOG"; then
   CONFIG=Debug; run_build Debug; RC=$?
+fi
+if [ $RC -ne 0 ] && grep -qE "Build input file cannot be found: .*Info\.plist" "$LOG"; then
+  echo "::warning::The repo is missing its Info.plist – retrying with a generated one"
+  run_build "$CONFIG" GENERATE_INFOPLIST_FILE=YES INFOPLIST_FILE= ; RC=$?
 fi
 [ $RC -eq 0 ] || fail "xcodebuild failed for scheme $SCHEME – see the log excerpt below."
 
