@@ -1,0 +1,223 @@
+name: build-ipa
+run-name: "IPA build ${{ inputs.build_id || github.run_id }} · ${{ inputs.repo_url }}"
+
+# Started by the IPA Finder app (or by hand from the Actions tab → build-ipa → Run workflow).
+# Builds an UNSIGNED .ipa from an open-source iOS / Flutter / React Native repo and attaches it to a release
+# tagged build-<build_id>, so an iPhone can download it straight away. Sideload it with AltStore / SideStore /
+# Sideloadly, which sign it with your own Apple ID.
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "Git URL of the app's source code (e.g. https://github.com/owner/app)"
+        required: true
+        type: string
+      ref:
+        description: "Branch, tag or commit (blank = default branch)"
+        required: false
+        default: ""
+        type: string
+      scheme:
+        description: "Xcode scheme (blank = auto)"
+        required: false
+        default: ""
+        type: string
+      project_path:
+        description: "Sub-folder, .xcodeproj or .xcworkspace (blank = auto-detect)"
+        required: false
+        default: ""
+        type: string
+      project_type:
+        description: "flutter | reactNative | expo | xcodegen | xcodeWorkspace | xcodeProject | swiftPlaygroundsApp (blank = auto)"
+        required: false
+        default: ""
+        type: string
+      build_id:
+        description: "Id used by the IPA Finder app to find this run (blank = run id)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      REPO_URL: ${{ inputs.repo_url }}
+      REF: ${{ inputs.ref }}
+      SCHEME: ${{ inputs.scheme }}
+      PROJECT_PATH: ${{ inputs.project_path }}
+      PROJECT_TYPE: ${{ inputs.project_type }}
+      BUILD_ID: ${{ inputs.build_id || github.run_id }}
+      APP_DIR: ${{ github.workspace }}/app
+      LOG: ${{ github.workspace }}/build.log
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      COCOAPODS_DISABLE_STATS: "true"
+    steps:
+      - name: Check out factory scripts
+        uses: actions/checkout@v4
+
+      - name: Check request
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          url = os.environ["REPO_URL"].strip()
+          bid = os.environ["BUILD_ID"]
+          blocked = ["iosgods", "appdb", "cypwn", "ipaomtk", "tutuapp", "tweakbox", "appvalley", "decrypt.day", "armconverter", "iphonecake", "appcake"]
+          if not re.match(r"^https://[A-Za-z0-9.-]+/[^\s]+$", url):
+              print("::error title=Bad link::repo_url must be an https:// git link to the app's source code"); sys.exit(1)
+          if any(b in url.lower() for b in blocked):
+              print("::error title=Not allowed::That site distributes cracked apps."); sys.exit(1)
+          if url.lower().endswith((".ipa", ".apk")):
+              print("::error title=Not source code::Give the source repository, not a built app file."); sys.exit(1)
+          if not re.match(r"^[A-Za-z0-9_-]{1,40}$", bid):
+              print("::error title=Bad build_id::letters, digits, - and _ only"); sys.exit(1)
+          PY
+          xcodebuild -version
+          echo "REPO_NAME=$(basename "${REPO_URL%.git}" | tr -cd 'A-Za-z0-9._-')" >> "$GITHUB_ENV"
+
+      - name: Clone app source
+        run: |
+          set -euo pipefail
+          if [ -z "$REF" ]; then
+            git clone --depth 1 --recurse-submodules --shallow-submodules "$REPO_URL" "$APP_DIR"
+          elif git clone --depth 1 --branch "$REF" --recurse-submodules --shallow-submodules "$REPO_URL" "$APP_DIR" 2>/dev/null; then
+            :
+          else
+            # a commit sha
+            git clone --recurse-submodules "$REPO_URL" "$APP_DIR"
+            git -C "$APP_DIR" checkout "$REF"
+            git -C "$APP_DIR" submodule update --init --recursive
+          fi
+          git -C "$APP_DIR" log -1 --format='Commit %h · %s · %ci'
+          echo "COMMIT=$(git -C "$APP_DIR" rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Detect project type
+        id: detect
+        run: |
+          set -uo pipefail
+          OUT=$(python3 scripts/detect.py "$APP_DIR" "$PROJECT_PATH" "$PROJECT_TYPE"); RC=$?
+          echo "$OUT"
+          echo "$OUT" >> "$GITHUB_OUTPUT"
+          if [ $RC -ne 0 ]; then
+            echo "BUILD_ERROR=$(echo "$OUT" | sed -n 's/^error=//p')" >> "$GITHUB_ENV"
+            echo "::error title=No iOS project::$(echo "$OUT" | sed -n 's/^error=//p')"
+            exit 1
+          fi
+          {
+            echo "TYPE=$(echo "$OUT" | sed -n 's/^type=//p')"
+            echo "WORKDIR=$(echo "$OUT" | sed -n 's/^workdir=//p')"
+            echo "CONTAINER=$(echo "$OUT" | sed -n 's/^container=//p')"
+          } >> "$GITHUB_ENV"
+
+      - name: Set up Flutter
+        if: steps.detect.outputs.type == 'flutter' || steps.detect.outputs.type == 'flutterNoIOS'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Set up Node
+        if: steps.detect.outputs.type == 'reactNative' || steps.detect.outputs.type == 'expo'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: bash scripts/deps.sh 2>&1 | tee -a "$LOG"; test ${PIPESTATUS[0]} -eq 0
+
+      - name: Build iOS app (unsigned)
+        run: bash scripts/build.sh
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          NAME=$(basename "$APP_PATH" .app | tr -cd 'A-Za-z0-9._-')
+          [ -n "$NAME" ] || NAME="$REPO_NAME"
+          rm -rf pkg && mkdir -p pkg/Payload
+          cp -R "$APP_PATH" pkg/Payload/
+          # strip leftovers that sideloading tools don't need
+          find pkg/Payload -name "_CodeSignature" -type d -prune -exec rm -rf {} + || true
+          find pkg/Payload -name "embedded.mobileprovision" -delete || true
+          IPA="$NAME-$BUILD_ID.ipa"
+          (cd pkg && zip -qry "../$IPA" Payload)
+          INFO="pkg/Payload/$(basename "$APP_PATH")/Info.plist"
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          echo "APP_NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$INFO" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$INFO" 2>/dev/null || echo "$NAME")" >> "$GITHUB_ENV"
+          echo "BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO" 2>/dev/null || echo '?')" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO" 2>/dev/null || echo '?')" >> "$GITHUB_ENV"
+          echo "IPA_SIZE=$(stat -f%z "$IPA")" >> "$GITHUB_ENV"
+          ls -lh "$IPA"
+          unzip -l "$IPA" | head -20
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NOTES=$(printf 'Unsigned IPA built from %s (%s, commit %s).\n\nApp: %s %s (%s)\nProject type: %s · scheme: %s\n\nSideload it with AltStore, SideStore or Sideloadly – they sign it with your own Apple ID.\nRun: %s' \
+            "$REPO_URL" "${REF:-default branch}" "$COMMIT" "$APP_NAME" "$APP_VERSION" "$BUNDLE_ID" "$TYPE" "${SCHEME_USED:-n/a}" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          gh release create "build-$BUILD_ID" "$IPA" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$APP_NAME $APP_VERSION ($BUILD_ID)" --notes "$NOTES" --latest=false
+          URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/build-$BUILD_ID/$IPA"
+          echo "DOWNLOAD_URL=$URL" >> "$GITHUB_ENV"
+          echo "Download: $URL"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.REPO_NAME }}-${{ env.BUILD_ID }}-ipa
+          path: ${{ env.IPA }}
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ env.BUILD_ID }}
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            if [ -n "${DOWNLOAD_URL:-}" ]; then
+              echo "## ✅ IPA ready: ${APP_NAME:-app} ${APP_VERSION:-}"
+              echo ""
+              echo "| | |"; echo "|---|---|"
+              echo "| Source | $REPO_URL (${REF:-default branch}, ${COMMIT:-?}) |"
+              echo "| Project | ${TYPE:-?} · scheme ${SCHEME_USED:-n/a} |"
+              echo "| Bundle id | ${BUNDLE_ID:-?} |"
+              echo "| Size | $(( ${IPA_SIZE:-0} / 1024 )) KB |"
+              echo "| Download | [$IPA]($DOWNLOAD_URL) |"
+              echo ""
+              echo "Unsigned: install with AltStore, SideStore or Sideloadly (they sign it with your Apple ID; free IDs expire after 7 days)."
+            else
+              echo "## ❌ Build failed"
+              echo ""
+              echo "**Source:** $REPO_URL (${REF:-default branch})  "
+              echo "**Project type:** ${TYPE:-not detected}  "
+              echo "**Reason:** ${BUILD_ERROR:-a step failed – see below}"
+              echo ""
+              echo "### Common causes"
+              echo "- The repo isn't an iOS app (native Android, a library, or macOS-only)."
+              echo "- It needs secrets or config files the author didn't publish (GoogleService-Info.plist, API keys)."
+              echo "- It needs an older/newer Xcode, or paid Apple capabilities."
+              echo "- More than one app in the repo: run again with *scheme* or *project_path* set."
+              if [ -s "$LOG" ]; then
+                echo ""
+                echo "### First errors from the log"
+                echo '```'
+                grep -E "error:|Error:|ERROR|fatal:|❌" "$LOG" | grep -v "^\s*$" | awk '!seen[$0]++' | head -25 | cut -c1-300
+                echo '```'
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
