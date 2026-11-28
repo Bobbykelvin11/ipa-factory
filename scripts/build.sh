@@ -12,7 +12,15 @@ fail() { echo "BUILD_ERROR=$1" >> "$GITHUB_ENV"; echo "::error title=Build faile
 
 if [[ "$TYPE" == flutter || "$TYPE" == flutterNoIOS ]]; then
   flutter build ios --release --no-codesign 2>&1 | tee -a "$LOG"
-  [ "${PIPESTATUS[0]}" -eq 0 ] || fail "flutter build ios failed – see the log excerpt below."
+  RC=${PIPESTATUS[0]}
+  if [ "$RC" -ne 0 ] && grep -q "pub-cache/hosted" "$LOG"; then
+    # Old apps often pin packages that no longer compile with today's Flutter: try newer package versions once.
+    echo "::warning::Build failed inside a package – retrying after 'flutter pub upgrade --major-versions'"
+    flutter pub upgrade --major-versions 2>&1 | tee -a "$LOG"
+    flutter build ios --release --no-codesign 2>&1 | tee -a "$LOG"
+    RC=${PIPESTATUS[0]}
+  fi
+  [ "$RC" -eq 0 ] || fail "flutter build ios failed – see the log excerpt below."
   APP=$(ls -d build/ios/iphoneos/*.app 2>/dev/null | head -1)
   [ -n "$APP" ] && found_app "$PWD/$APP"
   fail "Flutter finished but no .app was produced."

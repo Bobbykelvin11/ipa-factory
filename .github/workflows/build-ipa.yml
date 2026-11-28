@@ -116,11 +116,25 @@ jobs:
             echo "CONTAINER=$(echo "$OUT" | sed -n 's/^container=//p')"
           } >> "$GITHUB_ENV"
 
+      - name: Pick Flutter version
+        id: flutterver
+        if: steps.detect.outputs.type == 'flutter' || steps.detect.outputs.type == 'flutterNoIOS'
+        run: |
+          cd "$APP_DIR/$WORKDIR"
+          V=""
+          [ -f .fvmrc ] && V=$(python3 -c "import json;print(json.load(open('.fvmrc')).get('flutter',''))" 2>/dev/null || true)
+          [ -z "$V" ] && [ -f .fvm/fvm_config.json ] && V=$(python3 -c "import json;print(json.load(open('.fvm/fvm_config.json')).get('flutterSdkVersion',''))" 2>/dev/null || true)
+          [ -z "$V" ] && [ -f .flutter-version ] && V=$(tr -d ' \n' < .flutter-version)
+          case "$V" in stable|beta|main|master) V="";; esac
+          echo "Flutter version: ${V:-latest stable}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
       - name: Set up Flutter
         if: steps.detect.outputs.type == 'flutter' || steps.detect.outputs.type == 'flutterNoIOS'
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ steps.flutterver.outputs.version }}
           cache: true
 
       - name: Set up Node
